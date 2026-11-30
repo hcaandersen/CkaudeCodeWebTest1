@@ -908,10 +908,19 @@ md('* Area law (Szekeres): R_xx/X^2 + R_yy/Y^2 = 0 implies that the transverse a
 md('* On the symmetry plane z = 0 all z-gradients of X, Y, L vanish, and the evolution equations give '
    '(XY)_tt/(XY) = L_tt/L with identical initial data, hence L(t,0) = X(t,0)Y(t,0) exactly. So the longitudinal '
    'stretch at the centre must collapse together with the transverse area.')
-md('* Kasner test of the singularity: if the approach is velocity-dominated (Kasner-like), p_i = Theta_i/theta '
-   'must satisfy sum p_i = 1 (identically) and sum p_i^2 -> 1, and K_i/theta^2 -> p_i(1 - p_i). A curvature '
-   'singularity has some p_i not in {0,1} (K ~ 1/tau^2 -> infinity); a mere coordinate (caustic / Killing-horizon) '
-   'degeneracy would have p = (1,0,0)-type exponents with K bounded.')
+md('* Singularity diagnostics at z=0 (where B_ab = 0 by the reflection symmetry in the aligned case, so '
+   'K^2 = K_x^2+K_y^2+K_z^2 = Kretschmann/8 is an invariant; the code also evaluates the Kretschmann scalar '
+   'directly from the sympy Riemann tensor as a check). If X, Y, L ~ tau^(a_x,a_y,a_z) (tau = proper time to the '
+   'singularity), Raychaudhuri fixes sum a = sum a^2 =: S, and p = Theta/theta = a/S. Because L = XY at z=0, L follows '
+   'the second root a_z = 1 - q_z of its geodesic-deviation equation L_tt = -K_z L; the spacetime (Kasner) exponents '
+   'are then q = (a_x, a_y, 1 - a_z), and a vacuum Kasner singularity requires sum q = sum q^2 = 1 and '
+   'S^2 K/theta^2 = q(1-q). K ~ 1/tau^2 -> infinity means a curvature singularity; a mere caustic of the lattice '
+   'has K bounded (as in Step 3).')
+md('* Domains: "fixed-domain" = all points evolved, ghost points exact. "exact-layer tol=..." = in addition the exact '
+   'product data are imposed on all points where one pulse factor is below tol (|v| or |u| beyond sqrt(ln(A/tol)) from '
+   'the pulse centre), i.e. only the interaction region is evolved. Needed for A=0.3 because the single-wave caustic '
+   'behind each incoming pulse reaches the boundary (t = 6 + u_c - Zmax = 7.84) before the centre collapses. The '
+   'neglected tail (tol) is a modelling error, checked by varying tol.')
 md()
 
 
@@ -947,6 +956,7 @@ def run_collision(A, sgn, N, zmax, tmax, tol=None, nray=24):
     snaps = []
     prev = {'t': 0.0, 'L': U[2].copy(), 'XY0': 1.0}
     events = {}
+    thr_hits = {}
 
     def cb(t, U, step):
         dg = lat.diagnostics(U, t)
@@ -969,6 +979,13 @@ def run_collision(A, sgn, N, zmax, tmax, tol=None, nray=24):
         rec['CHrms_int'].append(np.sqrt(np.mean(dg['CH'][inter]**2)) if inter.any() else 0.0)
         jx = int(np.argmin(np.where(free, U[0], np.inf)))
         rec['Xmin'].append(U[0, jx]); rec['zXmin'].append(lat.z[jx])
+        jk = int(np.argmax(np.where(free, K2, -1.0)))
+        for thr in [1e1, 1e2, 1e3, 1e4, 1e6]:
+            if K2[jk] >= thr and thr not in thr_hits:
+                thr_hits[thr] = dict(t=float(t), z=float(lat.z[jk]), X=float(U[0, jk]), Y=float(U[1, jk]),
+                                     L=float(U[2, jk]), K=[float(dg['Kx'][jk]), float(dg['Ky'][jk]), float(dg['Kz'][jk])],
+                                     CH_at=float(dg['CH'][jk]), CHmax=float(np.max(np.abs(dg['CH'][free]))),
+                                     XY0=float(U[0, i0]*U[1, i0]), L0=float(U[2, i0]))
         # advance rays (Heun with L at old/new time)
         dtt = t - prev['t']
         act = ~ray['done']
@@ -1006,7 +1023,7 @@ def run_collision(A, sgn, N, zmax, tmax, tol=None, nray=24):
     cb(0.0, U, 0)
     U, t, status = evolve(lat, U, 0.0, tmax, every=1, callback=cb, stop=stop)
     rec = {k: np.array(v) for k, v in rec.items()}
-    return dict(lat=lat, rec=rec, snaps=snaps, status=status, t_end=t, events=events, s_star=s_star,
+    return dict(lat=lat, rec=rec, snaps=snaps, status=status, t_end=t, events=events, s_star=s_star, thr_hits=thr_hits,
                 ray=dict(s=s_list, t=ray['t'], XYnum=ray['XYnum'], XYpred=2*Fs(s_list)**2 - 1),
                 CH0=float(np.max(np.abs(d0['CH']))), CM0=float(np.max(np.abs(d0['CM']))))
 
@@ -1046,6 +1063,7 @@ for A, sgn, zmax, tol, hs in configs:
         p, sp2, Kn, tht = kasner_analysis(rec)
         res = dict(h=r['lat'].h, N=N, zmax=zmax, tol=tol, status=r['status'], t_end=float(r['t_end']),
                    events=r['events'], CH0=r['CH0'], CM0=r['CM0'], s_star=r['s_star'],
+                   K2_threshold_hits={'%g' % k: v for k, v in r['thr_hits'].items()},
                    max_abs_L0_minus_XY0=float(np.max(np.abs(rec['L0'] - rec['X0']*rec['Y0']))),
                    runtime_s=time.time() - tt0)
         for tq in [6.0, 8.0, 10.0, 15.0, 20.0, 25.0, 30.0, 32.0]:
@@ -1058,14 +1076,23 @@ for A, sgn, zmax, tol, hs in configs:
         # samples by the value of L(z=0) on the way to the singularity
         bylevel = {}
         for lev in [0.5, 0.2, 0.1, 0.05, 0.02, 0.01, 0.005, 0.002]:
-            j = np.where(rec['L0'] <= lev)[0]
+            j = np.where((rec['L0'] <= lev) & (rec['L0'] > 0) & (rec['CHmax'] < 1.0))[0]
             if len(j):
                 j = j[0]
+                # Kasner reinterpretation: lattice exponents a = S p (S = 1/sum p^2, so that Raychaudhuri holds for
+                # power laws); spacetime Kasner exponents q = (a_x, a_y, 1 - a_z) (L follows the other root of the
+                # z geodesic-deviation equation, forced by L = XY at z=0); vacuum Kasner needs sum q = sum q^2 = 1
+                S_ = 1.0/sp2[j]
+                a_ = S_*p[j]
+                q_ = np.array([a_[0], a_[1], 1 - a_[2]])
                 bylevel['L0=%g' % lev] = dict(t=float(rec['t'][j]), K2_0=float(rec['Kx0'][j]**2 + rec['Ky0'][j]**2 + rec['Kz0'][j]**2),
                                               KRE0=float(rec['KRE0'][j]), KREmax=float(rec['KREmax'][j]),
                                               K2max_int=float(rec['K2max_int'][j]), XY0=float(rec['X0'][j]*rec['Y0'][j]),
                                               p=p[j].tolist(), sum_p2=float(sp2[j]), K_over_theta2=Kn[j].tolist(),
                                               p1mp=(p[j]*(1 - p[j])).tolist(), CHmax=float(rec['CHmax'][j]),
+                                              S=float(S_), q=q_.tolist(), sum_q=float(q_.sum()), sum_q2=float((q_**2).sum()),
+                                              q1mq=(q_*(1 - q_)).tolist(), S2_K_over_theta2=(S_**2*Kn[j]).tolist(),
+                                              t_sing_est=float(rec['t'][j] + S_/abs(tht[j])),
                                               CHrms_int=float(rec['CHrms_int'][j]))
         res['by_L0'] = bylevel
         l_ = len(rec['t']) - 1
@@ -1100,16 +1127,26 @@ for key, d in step5.items():
     md()
     md('First non-positive X / Y / L among evolved points: ' + '; '.join('N=%d: %s' % (N, r['events'] or 'none') for N, r in d.items()))
     md()
+    md('First time the maximum of K^2 = K_x^2+K_y^2+K_z^2 over evolved points exceeds a threshold, where, and the state there:')
+    md()
+    md('| N | threshold | t | z | X | Y | L | (K_x,K_y,K_z) | C_H there | max|C_H| | XY(z=0) | L(z=0) |')
+    md('|---|---|---|---|---|---|---|---|---|---|---|---|')
+    for N, r in d.items():
+        for thr, v in r['K2_threshold_hits'].items():
+            md('| %d | %s | %.5f | %.3f | %.3e | %.3e | %.3e | (%.2e, %.2e, %.2e) | %.1e | %.1e | %.3e | %.4f |' % (
+                N, thr, v['t'], v['z'], v['X'], v['Y'], v['L'], *v['K'], v['CH_at'], v['CHmax'], v['XY0'], v['L0']))
+    md()
     md('Approach to the centre singularity, sampled when L(z=0) first drops below a level (K^2 = K_x^2+K_y^2+K_z^2 at z=0; '
        'p = Theta/theta; Kasner prediction K_i/theta^2 = p_i(1-p_i)):')
     md()
-    md('| N | L(0) level | t | K^2(z=0) | Kretschmann/8 at z=0 | max|Kretschmann| (evolved) | XY(0) | p = (p_x,p_y,p_z) | sum p^2 | K/theta^2 | p(1-p) | rms C_H (int.) |')
-    md('|---|---|---|---|---|---|---|---|---|---|---|---|')
+    md('| N | L(0) level | t | K^2(z=0) | Kretschmann/8 at z=0 | max|Kretschmann| (evolved) | XY(0) | p = Theta/theta | sum p^2 | K/theta^2 | Kasner q = (a_x, a_y, 1-a_z) | sum q, sum q^2 | q(1-q) | S^2 K/theta^2 | t_sing estimate | rms C_H (int.) |')
+    md('|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|')
     for N, r in d.items():
         for lev, v in r['by_L0'].items():
-            md('| %d | %s | %.5f | %.4e | %.4e | %.3e | %.3e | (%.3f, %.3f, %.3f) | %.4f | (%.3f, %.3f, %.3f) | (%.3f, %.3f, %.3f) | %.1e |' % (
+            md('| %d | %s | %.5f | %.4e | %.4e | %.3e | %.3e | (%.3f, %.3f, %.3f) | %.4f | (%.4f, %.4f, %.4f) | (%.3f, %.3f, %.3f) | %.3f, %.3f | (%.3f, %.3f, %.3f) | (%.3f, %.3f, %.3f) | %.4f | %.1e |' % (
                 N, lev.split('=')[1], v['t'], v['K2_0'], v['KRE0']/8, v['KREmax'], v['XY0'], *v['p'], v['sum_p2'],
-                *v['K_over_theta2'], *v['p1mp'], v['CHrms_int']))
+                *v['K_over_theta2'], *v['q'], v['sum_q'], v['sum_q2'], *v['q1mq'], *v['S2_K_over_theta2'],
+                v['t_sing_est'], v['CHrms_int']))
     md()
 
 # ----------------------------------------------------------------------------------------
@@ -1122,7 +1159,7 @@ KX = np.array([s[1] for s in snaps])
 fig, ax = plt.subplots(1, 2, figsize=(12, 5))
 vm = np.nanpercentile(np.abs(KX[np.isfinite(KX)]), 99.5)
 im = ax[0].pcolormesh(zgrid, tsn, np.clip(KX, -vm, vm), cmap='RdBu_r', vmin=-vm, vmax=vm, shading='auto')
-ax[0].plot(zgrid, zgrid + waves[0.2].uc, 'k--', lw=1, label='u = u_c (caustic)')
+ax[0].plot(zgrid, zgrid + waves[0.2].uc, 'k--', lw=1, label='u = u_c (caustic; reaches z=-10 at t=10.43)')
 ax[0].set_ylim(tsn[0], tsn[-1]); ax[0].set_xlabel('z (comoving label)'); ax[0].set_ylabel('t (proper time)')
 ax[0].set_title('K_x(t,z) = -X_tt/X, single wave A=0.2, N=801')
 ax[0].legend(loc='upper left')
@@ -1160,12 +1197,15 @@ for k, lab in enumerate(['K_x', 'K_y', 'K_z']):
 cols = ['C3', 'C4', 'C5']
 for (ts0, (tg_, ys_)), c in zip(silent_runs.items(), cols):
     ax[0].plot(tg_, ys_[:, 4], '--', color=c, label='silent K_x from t=%.1f' % ts0)
-ax[0].set_xlim(Z0 - 3, Z0 + 3); ax[0].set_xlabel('t'); ax[0].set_title('tidal tensor at z=%g: true vs silent ODE' % Z0)
+ax[0].set_xlim(Z0 - 3, Z0 + 3); ax[0].set_ylim(-0.6, 0.6); ax[0].set_xlabel('t')
+ax[0].set_title('tidal tensor at z=%g: true vs silent ODE (y clipped; silent run from t=2.5 blows up at t~6)' % Z0, fontsize=9)
 ax[0].legend(fontsize=7)
 for k in range(2):
     ax[1].plot(ts, sg_t[:, k], label='true sigma_%s' % 'xy'[k])
 tg_, ys_ = silent_runs[Z0 - 2.5]
-ax[1].plot(tg_, ys_[:, 1], '--', label='silent sigma_x'); ax[1].plot(tg_, ys_[:, 2], '--', label='silent sigma_y')
+ax[1].plot(tg_, ys_[:, 1], '--', label='silent sigma_x (from t=%.1f)' % (Z0 - 2.5))
+ax[1].plot(tg_, ys_[:, 2], '--', label='silent sigma_y (from t=%.1f)' % (Z0 - 2.5))
+ax[1].set_ylim(-0.4, 0.4)
 ax[1].plot(tg, ys_true[:, 1], ':', lw=2, label='theta/sigma eqs with TRUE E: sigma_x')
 ax[1].set_xlim(Z0 - 3, 8); ax[1].set_xlabel('t'); ax[1].set_title('shear'); ax[1].legend(fontsize=7)
 plt.tight_layout(); plt.savefig(os.path.join(RES, 'exp4_silent_vs_true.png'), dpi=120); plt.close()
@@ -1203,7 +1243,8 @@ for key, mk_ in [('A=0.1,aligned,fixed-domain', 'o'), ('A=0.3,aligned,exact-laye
 ax[0, 2].set_xlabel('t'); ax[0, 2].set_ylabel('XY at z=0'); ax[0, 2].set_title('area law check at z=0', fontsize=9)
 ax[0, 2].legend(fontsize=6)
 ax[1, 2].invert_xaxis(); ax[1, 2].set_xlabel('L(t, z=0) (= XY there)'); ax[1, 2].set_ylabel('K^2 at z=0')
-ax[1, 2].set_title('curvature vs collapse at the centre', fontsize=9); ax[1, 2].legend(fontsize=6)
+ax[1, 2].set_title('curvature vs collapse at the centre (K^2 ~ L^-3 expected for Kasner q_z=-1/3)', fontsize=9)
+ax[1, 2].set_ylim(1e-8, 1e10); ax[1, 2].legend(fontsize=6)
 plt.tight_layout(); plt.savefig(os.path.join(RES, 'exp4_collision.png'), dpi=110); plt.close()
 
 OUT['runtime_s'] = time.time() - T0
