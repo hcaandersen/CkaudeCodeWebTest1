@@ -253,8 +253,9 @@ p = tanh(Hτ). ✓
 
 - It does not derive Postulate F. Jacobson's thermodynamic argument is the best available
   candidate for a *reason* for F, and it uses null, not timelike, congruences; it then leaves Λ
-  as an integration constant, whereas the timelike form fixes Λ. In the present language: null
-  focusing is blind to the trace part, timelike focusing is not.
+  as an integration constant. In the timelike form R_ab u^a u^b determines R_ab completely, so Λ
+  cannot be an integration constant; it has to appear as a coupling in the source law. In the
+  present language: null focusing is blind to the trace part, timelike focusing is not.
 - The trace condition is 1 equation per direction u; holding for all u it gives the 10 Einstein
   equations. The remaining 10 curvature components (Weyl) are unconstrained locally. Their
   evolution is governed by the Bianchi identities, which couple a worldline to its neighbours
