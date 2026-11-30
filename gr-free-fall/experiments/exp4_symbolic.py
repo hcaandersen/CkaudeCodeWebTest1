@@ -63,8 +63,13 @@ def derive():
         'Kz_eq_minus_Ltt_over_L': sp.simplify(tidal['z'] + Ltt/L),
         'traceK_equals_R_tt': sp.simplify(tidal['x'] + tidal['y'] + tidal['z'] - Ric[0, 0]),
     }
+    # Kretschmann scalar R_abcd R^abcd (diagonal metric): sum_(a,b,c,d) (R^a_bcd)^2 g_aa g^bb g^cc g^dd
+    kre = 0
+    for (a, b, c, d), v in Riem.items():
+        if v != 0:
+            kre += v**2*g[a, a]*ginv[b, b]*ginv[c, c]*ginv[d, d]
     return dict(Ric=Ric, G=G, evol=sol, CH=sp.simplify(G[0, 0]), CM=sp.simplify(G[0, 3]),
-                tidal=tidal, checks=checks, Xtt=Xtt, Ytt=Ytt, Ltt=Ltt)
+                tidal=tidal, checks=checks, Xtt=Xtt, Ytt=Ytt, Ltt=Ltt, kretschmann=kre)
 
 
 def plain(expr):

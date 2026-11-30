@@ -45,13 +45,14 @@ def md(s=''):
 # ----------------------------------------------------------------------------------------
 sym = S.derive()
 names = ['X', 'Y', 'L', 'Xt', 'Yt', 'Lt', 'Xz', 'Yz', 'Lz', 'Xzz', 'Yzz', 'Lzz', 'Xtz', 'Ytz', 'Ltz']
-SY = {nm: sp.Symbol(nm) for nm in names}
+SY = {nm: sp.Symbol(nm) for nm in names + ['Xtt', 'Ytt', 'Ltt']}
 
 
 def to_syms(expr):
     t, z = S.t, S.z
     rep = {}
     for f, nm in [(S.X, 'X'), (S.Y, 'Y'), (S.L, 'L')]:
+        rep[sp.diff(f, t, 2)] = SY[nm + 'tt']
         rep[sp.diff(f, t, z)] = SY[nm + 'tz']
         rep[sp.diff(f, z, 2)] = SY[nm + 'zz']
         rep[sp.diff(f, t)] = SY[nm + 't']
@@ -73,6 +74,8 @@ f_Ytt = sp.lambdify(args, ev_Y, 'numpy')
 f_Ltt = sp.lambdify(args, ev_L, 'numpy')
 f_CH = sp.lambdify(args, CH_e, 'numpy')
 f_CM = sp.lambdify(args, CM_e, 'numpy')
+KRE_e = to_syms(sym['kretschmann'])
+f_KRE = sp.lambdify(args + [SY['Xtt'], SY['Ytt'], SY['Ltt']], KRE_e, 'numpy')
 
 md('# Experiment 4 - freely falling particle lattice in plane gravitational waves')
 md()
@@ -325,7 +328,11 @@ class Lattice:
     """Method of lines on z_i = -Zmax + i h (i=0..N-1); two ghost points per side filled with
     exact data (Dirichlet from the exact solution `bc_waves`) at every RK stage."""
 
-    def __init__(self, N, Zmax, bc_waves):
+    def __init__(self, N, Zmax, bc_waves, mask_fn=None):
+        """mask_fn(t, z) -> bool array: interior points where the exact data are imposed (a
+        'Dirichlet layer'; used to excise regions whose solution is known exactly)."""
+        self.mask_fn = mask_fn
+        self._gcache = {}
         self.N, self.Zmax = N, Zmax
         self.h = 2*Zmax/(N - 1)
         self.z = -Zmax + self.h*np.arange(N)
@@ -338,12 +345,38 @@ class Lattice:
         ex = exact_state(self.bc_waves, t, self.z)
         return np.array([ex['X'], ex['Y'], ex['L'], ex['Xt'], ex['Yt'], ex['Lt']])
 
+    def _exact_ghost(self, t):
+        if t not in self._gcache:
+            if len(self._gcache) > 8:
+                self._gcache.clear()
+            ex = exact_state(self.bc_waves, t, np.concatenate([self.gl, self.gr]))
+            self._gcache[t] = np.array([ex['X'], ex['Y'], ex['L'], ex['Xt'], ex['Yt'], ex['Lt']])
+        return self._gcache[t]
+
+    def masked(self, t):
+        if self.mask_fn is None:
+            return None
+        m = self.mask_fn(t, self.z)
+        return m if m.any() else None
+
+    def exact_at(self, t, m):
+        ex = exact_state(self.bc_waves, t, self.z[m])
+        return ex
+
+    def impose(self, U, t):
+        m = self.masked(t)
+        if m is not None:
+            ex = self.exact_at(t, m)
+            U = U.copy()
+            U[:, m] = np.array([ex['X'], ex['Y'], ex['L'], ex['Xt'], ex['Yt'], ex['Lt']])
+        return U
+
     def ghost(self, U, t):
         G = np.empty((6, self.N + 2*NG))
         G[:, NG:-NG] = U
-        for zs, sl in [(self.gl, slice(0, NG)), (self.gr, slice(-NG, None))]:
-            ex = exact_state(self.bc_waves, t, zs)
-            G[:, sl] = np.array([ex['X'], ex['Y'], ex['L'], ex['Xt'], ex['Yt'], ex['Lt']])
+        eg = self._exact_ghost(t)
+        G[:, :NG] = eg[:, :NG]
+        G[:, -NG:] = eg[:, NG:]
         return G
 
     def derivs(self, U, t):
@@ -356,15 +389,25 @@ class Lattice:
         return d
 
     def rhs(self, U, t):
+        m = self.masked(t)
+        if m is not None:
+            ex = self.exact_at(t, m)
+            U = U.copy()
+            U[:, m] = np.array([ex['X'], ex['Y'], ex['L'], ex['Xt'], ex['Yt'], ex['Lt']])
         d = self.derivs(U, t)
         a = [d[n] for n in names]
-        return np.array([U[3], U[4], U[5], f_Xtt(*a), f_Ytt(*a), f_Ltt(*a)]), d
+        with np.errstate(all='ignore'):
+            R = np.array([U[3], U[4], U[5], f_Xtt(*a), f_Ytt(*a), f_Ltt(*a)])
+        if m is not None:
+            R[:, m] = np.array([ex['Xt'], ex['Yt'], ex['Lt'], ex['Xtt'], ex['Ytt'], ex['Ltt']])
+        return R, d
 
     def diagnostics(self, U, t):
         d = self.derivs(U, t)
         a = [d[n] for n in names]
         Xtt, Ytt, Ltt = f_Xtt(*a), f_Ytt(*a), f_Ltt(*a)
-        return dict(CH=f_CH(*a), CM=f_CM(*a), Kx=-Xtt/U[0], Ky=-Ytt/U[1], Kz=-Ltt/U[2])
+        return dict(CH=f_CH(*a), CM=f_CM(*a), Kx=-Xtt/U[0], Ky=-Ytt/U[1], Kz=-Ltt/U[2],
+                    KRE=f_KRE(*a, Xtt, Ytt, Ltt))
 
 
 def rk4_step(lat, U, t, dt):
@@ -385,7 +428,7 @@ def evolve(lat, U, t0, t1, cfl=0.25, every=None, callback=None, adapt=True, stop
         dt = cfl*lat.h*(min(1.0, np.min(np.abs(U[2]))) if adapt else 1.0)
         dt = min(dt, t1 - t)
         with np.errstate(all='ignore'):
-            Un = rk4_step(lat, U, t, dt)
+            Un = lat.impose(rk4_step(lat, U, t, dt), t + dt)
         if not np.all(np.isfinite(Un)):
             status = 'non-finite at t=%.6f' % (t + dt)
             break
@@ -401,10 +444,13 @@ def evolve(lat, U, t0, t1, cfl=0.25, every=None, callback=None, adapt=True, stop
     return U, t, status
 
 
-def errnorm(lat, U, t):
+def errnorm(lat, U, t, skip=0):
     ex = exact_state(lat.bc_waves, t, lat.z)
     E = np.array([ex['X'], ex['Y'], ex['L'], ex['Xt'], ex['Yt'], ex['Lt']])
-    return np.max(np.abs(U - E), axis=1)
+    D = np.abs(U - E)
+    if skip:
+        D = D[:, skip:-skip]
+    return np.max(D, axis=1)
 
 
 # ----------------------------------------------------------------------------------------
@@ -431,11 +477,12 @@ for A in [0.05, 0.2, 0.5]:
     for N in [201, 401, 801, 1601]:
         lat = Lattice(N, zmax, [(wv, 1, 0.0, 1.0)])
         U = lat.initial()
-        ts, errs, chs, cms = [], [], [], []
+        ts, errs, chs, cms, erri = [], [], [], [], []
 
         def cb(t, U, step):
             ts.append(t)
             errs.append(errnorm(lat, U, t).max())
+            erri.append(errnorm(lat, U, t, skip=(N - 1)//20).max())
             dg = lat.diagnostics(U, t)
             chs.append(np.sqrt(np.mean(dg['CH']**2)))
             cms.append(np.sqrt(np.mean(dg['CM']**2)))
@@ -443,29 +490,34 @@ for A in [0.05, 0.2, 0.5]:
         nev = max(1, (N - 1)//200)
         U, t, status = evolve(lat, U, 0.0, tend, every=nev, callback=cb)
         resA[N] = dict(h=lat.h, t=np.array(ts), err=np.array(errs), CH=np.array(chs), CM=np.array(cms),
+                       erri=np.array(erri),
                        status=status, err_final=errnorm(lat, U, t).tolist())
     Ns = sorted(resA)
     orders = []
     for a, b in zip(Ns[:-1], Ns[1:]):
         orders.append(np.log2(resA[a]['err'][-1]/resA[b]['err'][-1]))
     ch_orders = [np.log2(resA[a]['CH'][-1]/resA[b]['CH'][-1]) for a, b in zip(Ns[:-1], Ns[1:])]
+    int_orders = [np.log2(resA[a]['erri'][-1]/resA[b]['erri'][-1]) for a, b in zip(Ns[:-1], Ns[1:])]
     step2[A] = dict(zmax=zmax, tend=tend,
                     err_final={N: float(resA[N]['err'][-1]) for N in Ns},
                     CH_rms_final={N: float(resA[N]['CH'][-1]) for N in Ns},
                     CM_rms_final={N: float(resA[N]['CM'][-1]) for N in Ns},
                     CH_rms_max={N: float(resA[N]['CH'].max()) for N in Ns},
                     order_err=[float(o) for o in orders], order_CH=[float(o) for o in ch_orders],
+                    err_interior_final={N: float(resA[N]['erri'][-1]) for N in Ns},
+                    order_err_interior=[float(o) for o in int_orders],
                     status={N: resA[N]['status'] for N in Ns})
     conv_fig_data[A] = resA
     md('A = %.2f (z in [-%.3g, %.3g], t_end = %.3g):' % (A, zmax, zmax, tend))
     md()
-    md('| N | h | max error (all 6 fields) at t_end | rms C_H at t_end | rms C_M at t_end |')
-    md('|---|---|---|---|---|')
+    md('| N | h | max error (all 6 fields) at t_end | same, excluding 5% of points at each boundary | rms C_H at t_end | rms C_M at t_end |')
+    md('|---|---|---|---|---|---|')
     for N in Ns:
-        md('| %d | %.4g | %.3e | %.3e | %.3e |' % (N, resA[N]['h'], resA[N]['err'][-1], resA[N]['CH'][-1],
-                                              resA[N]['CM'][-1]))
+        md('| %d | %.4g | %.3e | %.3e | %.3e | %.3e |' % (N, resA[N]['h'], resA[N]['err'][-1], resA[N]['erri'][-1],
+                                                      resA[N]['CH'][-1], resA[N]['CM'][-1]))
     md()
-    md('Observed convergence orders (error): ' + ', '.join('%.2f' % o for o in orders)
+    md('Observed convergence orders (error, whole grid): ' + ', '.join('%.2f' % o for o in orders)
+       + '; (error, interior): ' + ', '.join('%.2f' % o for o in int_orders)
        + '; (C_H): ' + ', '.join('%.2f' % o for o in ch_orders))
     md()
 OUT['step2'] = {str(k): v for k, v in step2.items()}
@@ -569,22 +621,31 @@ for A in [0.2, 0.5]:
     wv = waves[A]
     zmax = ZMAX if A < 0.4 else 2.0
     step3[A] = {}
-    for N in [401, 801, 1601]:
-        lat = Lattice(N, zmax, [(wv, 1, 0.0, 1.0)])
+    for variant in ['plain', 'layer']:
+      step3[A][variant] = {}
+      # 'layer': exact data imposed for z < max(-zmax+2, z_caustic(t) - dz), dz = 0.05/|F'| (points whose exact F < -0.05);
+      # the first evolved point crossing F = 0 is then 2 units inside the domain, away from the ghost zone
+      dzl = 0.05/abs(wv.Fp_behind)
+      mfn = None if variant == 'plain' else (lambda t, z, wv=wv, zmax=zmax, dzl=dzl: z < max(-zmax + 2.0, t - wv.uc - dzl))
+      for N in [401, 801, 1601]:
+        lat = Lattice(N, zmax, [(wv, 1, 0.0, 1.0)], mask_fn=mfn)
         U = lat.initial()
         tl = dict(t=[], Xmin=[], zXmin=[], Kabs=[], Kabs_exact_region=[], err=[], CH=[], track=[])
         snaps = []
         # watch interior points at fixed z (left part of the grid)
-        zwatch = np.array([-zmax + 0.5, -zmax + 1.0, -zmax + 2.0])
+        zwatch = np.array([-zmax + 0.5, -zmax + 1.0, -zmax + 2.0]) if variant == 'plain' else \
+            np.array([-zmax + 2.0, -zmax + 2.5, -zmax + 3.0])
         iw = [int(round((zw + zmax)/lat.h)) for zw in zwatch]
         watch = {i: dict(z=float(lat.z[i]), t=[], X=[], Kx=[], Ky=[], Kz=[], CH=[], errX=[]) for i in iw}
 
         def cb(t, U, step):
             dg = lat.diagnostics(U, t)
             K = np.sqrt(dg['Kx']**2 + dg['Ky']**2 + dg['Kz']**2)
-            i = int(np.argmin(U[0]))
+            mk = lat.masked(t)
+            Xf = U[0] if mk is None else np.where(mk, np.inf, U[0])
+            i = int(np.argmin(Xf))  # smallest X among evolved points
             tl['t'].append(t); tl['Xmin'].append(U[0, i]); tl['zXmin'].append(lat.z[i])
-            tl['Kabs'].append(np.nanmax(K))
+            tl['Kabs'].append(K[i])  # |K| at the point of smallest X
             tl['err'].append(errnorm(lat, U, t).max())
             tl['CH'].append(np.nanmax(np.abs(dg['CH'])))
             for j in iw:
@@ -592,22 +653,23 @@ for A in [0.2, 0.5]:
                 w['t'].append(t); w['X'].append(U[0, j]); w['Kx'].append(dg['Kx'][j]); w['Ky'].append(dg['Ky'][j])
                 w['Kz'].append(dg['Kz'][j]); w['CH'].append(dg['CH'][j])
                 w['errX'].append(U[0, j] - exact_state(lat.bc_waves, t, lat.z[j:j+1])['X'][0])
-            if A == 0.2 and N == 801 and step % 8 == 0:
+            if A == 0.2 and N == 801 and variant == 'plain' and step % 8 == 0:
                 snaps.append((t, dg['Kx'].copy(), U[0].copy()))
 
         first_cross = {}
 
         def stop(t, U):
             # do NOT stop when X crosses zero: let the code try to go through the caustic
-            if np.min(U[0]) <= 0 and 'X' not in first_cross:
-                first_cross['X'] = (t, float(lat.z[np.argmin(U[0])]))
+            free = np.ones(N, bool) if lat.masked(t) is None else ~lat.masked(t)
+            if np.min(U[0][free]) <= 0 and 'X' not in first_cross:
+                first_cross['X'] = (float(t), float(lat.z[free][np.argmin(U[0][free])]))
             if np.max(np.abs(U)) > 1e6:
                 return 'max|U| > 1e6 at t=%.6f' % t
             return None
         cb(0.0, U, 0)
-        U, t, status = evolve(lat, U, 0.0, wv.uc - zmax + 3.0, every=1, callback=cb, stop=stop)
+        U, t, status = evolve(lat, U, 0.0, wv.uc - zmax + 5.0, every=1, callback=cb, stop=stop)
         tl = {k: np.array(v) for k, v in tl.items() if len(v)}
-        first_pred = wv.uc - zmax  # caustic reaches z=-zmax (first grid point)
+        first_pred = wv.uc - zmax + (0.0 if variant == 'plain' else 2.0)  # caustic reaches first evolved point
         res = dict(h=lat.h, zmax=zmax, status=status, t_stop=float(t), t_caustic_at_first_point=float(first_pred),
                    first_X_le_0=first_cross.get('X'),
                    t_caustic_at_watch=[float(wv.uc + w['z']) for w in watch.values()])
@@ -622,7 +684,7 @@ for A in [0.2, 0.5]:
             w = {k: np.array(v) if k != 'z' else v for k, v in w.items()}
             tc = wv.uc + w['z']
             entry = dict(z=w['z'], t_pred=float(tc))
-            for frac in [0.5, 0.1, 0.02]:
+            for frac in [0.5, 0.1, 0.02, 0.005, 0.001]:
                 # time when exact F at this z equals frac
                 tt_ = tc - frac/abs(wv.Fp_behind)
                 k = np.searchsorted(w['t'], tt_)
@@ -643,46 +705,50 @@ for A in [0.2, 0.5]:
                                                                          w['Kz'][w['t'] > tc]])))) if np.any(w['t'] > tc) else None
             wsum.append(entry)
         res['watch'] = wsum
-        step3[A][N] = res
-        if A == 0.2 and N == 801:
+        step3[A][variant][N] = res
+        if A == 0.2 and N == 801 and variant == 'plain':
             kx_store = (snaps, lat.z.copy(), tl)
-    md('A = %.2f, u_c = %.4f, domain z in [-%.3g, %.3g]. The caustic is a null plane u = t - z = u_c moving to +z; '
-       'the first particles to reach it are those at the left end, at t = u_c - Zmax = %.4f.'
-       % (A, wv.uc, zmax, zmax, wv.uc - zmax))
-    md()
-    md('| N | stop reason | t_stop | Xmin, max|K|, max err at t_pred-1 | Xmin, max|K|, max err at t_pred-0.1 |')
-    md('|---|---|---|---|---|')
-    for N, r in step3[A].items():
-        b1 = r.get('before_1', {}); b2 = r.get('before_0.1', {})
-        md('| %d | %s | %.4f | %.3e, %.2e, %.2e | %.3e, %.2e, %.2e |' % (
-            N, r['status'], r['t_stop'], b1.get('Xmin', np.nan), b1.get('maxK', np.nan), b1.get('err', np.nan),
-            b2.get('Xmin', np.nan), b2.get('maxK', np.nan), b2.get('err', np.nan)))
-    md()
-    md('First time any grid value X <= 0: ' + ', '.join('N=%d: %s' % (N, r['first_X_le_0']) for N, r in step3[A].items()))
-    md()
-    md('Passing through the caustic (watch points; the code was NOT stopped at X=0):')
-    md()
-    md('| N | z | predicted t_c | X changed sign? at t | max|X-X_exact| before t_c | X-X_exact at t_c+0.5 | max|K| after t_c | t_last, X_last |')
-    md('|---|---|---|---|---|---|---|---|')
-    for N, r in step3[A].items():
-        for e in r['watch']:
-            md('| %d | %.3f | %.4f | %s %s | %s | %s | %s | %.4f, %.3e |' % (
-                N, e['z'], e['t_pred'], e['crossed'], fmt(e['t_cross_num']), fmt(e['max_abs_errX_before_tc']),
-                fmt(e['errX_tc+0.5']), fmt(e['maxK_after_tc']), e['t_last'], e['X_last']))
-    md()
-    md('Tidal eigenvalues measured by the lattice at interior watch points as their exact F -> 0 '
-       '(highest resolution N=1601):')
-    md()
-    md('| z | predicted caustic time | F | t | X (numerical) | K_x | K_y | K_z |')
-    md('|---|---|---|---|---|---|---|---|')
-    for e in step3[A][1601]['watch']:
-        for frac in [0.5, 0.1, 0.02]:
-            k = e.get('F=%g' % frac)
-            if k:
-                md('| %.3f | %.4f | %g | %.4f | %.3e | %.2e | %.2e | %.2e |' % (
-                    e['z'], e['t_pred'], frac, k['t'], k['X'], k['Kx'], k['Ky'], k['Kz']))
-    md()
-OUT['step3'] = {str(A): {str(N): r for N, r in d.items()} for A, d in step3.items()}
+    for variant in ['plain', 'layer']:
+        md('A = %.2f, u_c = %.4f, domain z in [-%.3g, %.3g], variant "%s". The caustic is a null plane u = t - z = u_c moving to +z; '
+           'the first evolved particles to reach it do so at t_pred = %.4f. %s'
+           % (A, wv.uc, zmax, zmax, variant, wv.uc - zmax + (0.0 if variant == 'plain' else 2.0),
+              'Plain: exact Dirichlet data only in the ghost points.' if variant == 'plain' else
+              'Layer: exact data imposed for z < max(-Zmax+2, z_caustic(t) - 0.05/|F\'|), so the first evolved point to '
+              'reach the caustic is 2 units inside the domain (t_pred = u_c - Zmax + 2), not next to the ghost zone.'))
+        md()
+        md('| N | stop reason | t_stop | at t_pred-1: Xmin (evolved pts), |K| at that point, max err | same at t_pred-0.1 |')
+        md('|---|---|---|---|---|')
+        for N, r in step3[A][variant].items():
+            b1 = r.get('before_1', {}); b2 = r.get('before_0.1', {})
+            md('| %d | %s | %.4f | %.3e, %.2e, %.2e | %.3e, %.2e, %.2e |' % (
+                N, r['status'], r['t_stop'], b1.get('Xmin', np.nan), b1.get('maxK', np.nan), b1.get('err', np.nan),
+                b2.get('Xmin', np.nan), b2.get('maxK', np.nan), b2.get('err', np.nan)))
+        md()
+        md('First time any grid value X <= 0: ' + ', '.join('N=%d: %s' % (N, r['first_X_le_0']) for N, r in step3[A][variant].items()))
+        md()
+        md('Passing through the caustic (watch points; the code was NOT stopped at X=0):')
+        md()
+        md('| N | z | predicted t_c | X changed sign? at t | max|X-X_exact| before t_c | X-X_exact at t_c+0.5 | max|K| after t_c | t_last, X_last |')
+        md('|---|---|---|---|---|---|---|---|')
+        for N, r in step3[A][variant].items():
+            for e in r['watch']:
+                md('| %d | %.3f | %.4f | %s %s | %s | %s | %s | %.4f, %.3e |' % (
+                    N, e['z'], e['t_pred'], e['crossed'], fmt(e['t_cross_num']), fmt(e['max_abs_errX_before_tc']),
+                    fmt(e['errX_tc+0.5']), fmt(e['maxK_after_tc']), e['t_last'], e['X_last']))
+        md()
+        md('Tidal eigenvalues measured by the lattice at interior watch points as their exact F -> 0 '
+           '(highest resolution N=1601):')
+        md()
+        md('| z | predicted caustic time | F | t | X (numerical) | K_x | K_y | K_z |')
+        md('|---|---|---|---|---|---|---|---|')
+        for e in step3[A][variant][1601]['watch']:
+            for frac in [0.5, 0.1, 0.02, 0.005, 0.001]:
+                k = e.get('F=%g' % frac)
+                if k:
+                    md('| %.3f | %.4f | %g | %.4f | %.3e | %.2e | %.2e | %.2e |' % (
+                        e['z'], e['t_pred'], frac, k['t'], k['X'], k['Kx'], k['Ky'], k['Kz']))
+        md()
+OUT['step3'] = {str(A): {v: {str(N): r for N, r in dd.items()} for v, dd in d.items()} for A, d in step3.items()}
 
 # ----------------------------------------------------------------------------------------
 # Step 4: silent truncation along a worldline
@@ -738,6 +804,8 @@ def rk4_ode(f, y0, tgrid):
         h = b - a
         k1 = f(y, a); k2 = f(y + h/2*k1, a + h/2); k3 = f(y + h/2*k2, a + h/2); k4 = f(y + h*k3, b)
         y = y + h/6*(k1 + 2*k2 + 2*k3 + k4)
+        if not np.all(np.isfinite(y)) or np.max(np.abs(y)) > 1e6:
+            break  # finite-time blow-up of the ODE
         ys.append(y)
     return np.array(ys)
 
@@ -750,14 +818,21 @@ for tstart in [Z0 - 2.5, Z0 - 1.5, Z0 - 0.5]:
     j0 = int(np.searchsorted(ts, tstart))
     tg = ts[j0:]
     y0 = np.concatenate([[th_t[j0]], sg_t[j0], Et[j0]])
-    ys = rk4_ode(lambda y, t: silent_rhs(y), y0, tg)
-    errE = np.max(np.abs(ys[:, 4:7] - Et[j0:]), axis=1)
-    errS = np.max(np.abs(ys[:, 1:4] - sg_t[j0:]), axis=1)
-    silent_runs[tstart] = (tg, ys)
+    with np.errstate(all='ignore'):
+        ys = rk4_ode(lambda y, t: silent_rhs(y), y0, tg)
+    nv = len(ys)
+    blow = float(tg[nv]) if nv < len(tg) else None
+    win = tg[:nv] <= Z0 + 2.0   # window covering the pulse passage
+    errE = np.max(np.abs(ys[:, 4:7] - Et[j0:j0 + nv]), axis=1)
+    errS = np.max(np.abs(ys[:, 1:4] - sg_t[j0:j0 + nv]), axis=1)
+    silent_runs[tstart] = (tg[:nv], ys)
+    jw = np.searchsorted(tg, Z0 + 2.0)
     step4['silent_from_t=%.2f' % ts[j0]] = dict(
+        silent_blowup_time=blow, max_err_E_pulse_window=float(errE[win].max()),
+        rel_err_E_pulse_window=float(errE[win].max()/np.max(np.abs(Et[j0:j0 + jw]))),
         E_true_at_start=Et[j0].tolist(), maxE_true_after=float(np.max(np.abs(Et[j0:]))),
         maxE_silent_after=float(np.max(np.abs(ys[:, 4:7]))), max_err_E=float(errE.max()),
-        rel_err_E=float(errE.max()/np.max(np.abs(Et[j0:]))), max_err_sigma=float(errS.max()),
+        rel_err_E=float(errE.max()/np.max(np.abs(Et[j0:j0 + nv]))), max_err_sigma=float(errS.max()),
         maxsigma_true=float(np.max(np.abs(sg_t[j0:]))))
 # with true E supplied
 j0 = int(np.searchsorted(ts, Z0 - 2.5))
@@ -789,12 +864,16 @@ OUT['step4'] = step4
 md('Lattice vs exact on this worldline: max|E_lattice - E_exact| = %.2e, max|Theta_lattice - Theta_exact| = %.2e '
    '(max|E| = %.3f).' % (err_E_lattice, err_Th_lattice, Emax))
 md()
-md('| silent ODE started at t | true E at start (K_x,K_y,K_z) | max|E| true afterwards | max|E| silent | max|E_silent - E_true| | relative | max|sigma_silent - sigma_true| (max|sigma_true|) |')
-md('|---|---|---|---|---|---|---|')
+md('Silent ODE integrated (RK4 on the lattice time grid) from t_start to t = 8 or until it blows up (|y| > 1e6). '
+   'Errors are over the interval where the ODE solution exists; "pulse window" = t_start..%g.' % (Z0 + 2))
+md()
+md('| t_start | true E at start (K_x,K_y,K_z) | silent ODE blow-up time | max|E| true | max|E| silent | max|E_silent - E_true| (relative), pulse window | same, whole interval | max|sigma_silent - sigma_true| (max|sigma_true|) |')
+md('|---|---|---|---|---|---|---|---|')
 for k, v in step4.items():
     if k.startswith('silent_from'):
-        md('| %s | (%.2e, %.2e, %.2e) | %.3e | %.3e | %.3e | %.2f | %.2e (%.2e) |' % (
-            k.split('=')[1], *v['E_true_at_start'], v['maxE_true_after'], v['maxE_silent_after'], v['max_err_E'],
+        md('| %s | (%.2e, %.2e, %.2e) | %s | %.3e | %.3e | %.3e (%.2f) | %.3e (%.2f) | %.2e (%.2e) |' % (
+            k.split('=')[1], *v['E_true_at_start'], fmt(v['silent_blowup_time']), v['maxE_true_after'],
+            v['maxE_silent_after'], v['max_err_E_pulse_window'], v['rel_err_E_pulse_window'], v['max_err_E'],
             v['rel_err_E'], v['max_err_sigma'], v['maxsigma_true']))
 md()
 md('With the TRUE E(t) inserted, the theta and sigma equations (geodesic deviation / Raychaudhuri) reproduce the '
@@ -811,185 +890,226 @@ md()
 # ----------------------------------------------------------------------------------------
 md('## Step 5 - head-on collision of two pulses')
 md()
-md('Initial data: right-mover F_R(u)e^{+-beta(u)} with u = t - z - 6 (centred at z=-6), left-mover '
-   'F_L(v)e^{+-s beta(v)} with v = t + z - 6 (centred at z=+6), X = X_R X_L, Y = Y_R Y_L, L = 1; s = +1 aligned, '
-   's = -1 opposite sign of beta in the second pulse. Boundary ghost points: exact single-wave data, which stay '
-   'exact until the interaction region |z| < t - 6 reaches the boundary at t = 6 + Zmax. Caveat built into '
-   'the problem: behind each pulse the lattice of that wave focuses, so the single-wave caustic reaches the '
-   'boundary at t = 6 + u_c - Zmax; Zmax is chosen ~ u_c/2 so both limits coincide at t ~ 6 + u_c/2.')
+md('Initial data: right-mover factor F(u)e^{+-beta(u)} with u = t - z - 6 (pulse centred at z=-6), left-mover '
+   'F(v)e^{+-s beta(v)} with v = t + z - 6 (centred at z=+6); X = X_R X_L, Y = Y_R Y_L, L = 1; s = +1 aligned, '
+   's = -1 opposite sign of beta in the second pulse (both collinear, so the metric stays diagonal). The product '
+   'is an exact solution wherever one of the two factors is trivial, i.e. outside the future of the region where '
+   'both pulses are non-zero. Ghost points carry this exact product data; they stay exact (to 1e-8) until the '
+   'tail of the other pulse reaches the boundary.')
 md()
-md('Exact area law used as an independent check: R_xx/X^2 + R_yy/Y^2 = 0 implies that the transverse area '
-   'A = XY obeys the flat 2D wave equation in the (t,z) metric, so A = F_R(U)^2 + F_L(V)^2 - 1 where U, V are the '
-   'null labels (Szekeres). On the symmetric worldline z=0, U = V = s(t), obtained by tracing the right-moving '
-   'null ray dz/dt = 1/L backwards through the numerical L until it leaves the interaction region; '
-   'A -> 0 where 2F(s)^2 = 1, i.e. F(s) = 1/sqrt(2), which happens BEFORE either single-wave focal point.')
+md('Exact relations used as independent checks:')
+md()
+md('* Area law (Szekeres): R_xx/X^2 + R_yy/Y^2 = 0 implies that the transverse area XY obeys the flat 2D wave '
+   'equation of the (t,z) metric, hence XY = F(s_R)^2 + F(s_L)^2 - 1, where s_R, s_L are the null labels of the '
+   'two null rays through the event. In the code rays dz/dt = +1/L are launched from z = -6 - s at t = 0 and '
+   'integrated through the numerical L; when a ray reaches z = 0 the prediction XY(t,0) = 2F(s)^2 - 1 is compared '
+   'with the simulation (symmetric collision, s_L = s_R). XY(z=0) -> 0 is predicted where F(s*) = 1/sqrt(2), i.e. '
+   'BEFORE either single-wave focal point (F = 0).')
+md('* On the symmetry plane z = 0 all z-gradients of X, Y, L vanish, and the evolution equations give '
+   '(XY)_tt/(XY) = L_tt/L with identical initial data, hence L(t,0) = X(t,0)Y(t,0) exactly. So the longitudinal '
+   'stretch at the centre must collapse together with the transverse area.')
+md('* Kasner test of the singularity: if the approach is velocity-dominated (Kasner-like), p_i = Theta_i/theta '
+   'must satisfy sum p_i = 1 (identically) and sum p_i^2 -> 1, and K_i/theta^2 -> p_i(1 - p_i). A curvature '
+   'singularity has some p_i not in {0,1} (K ~ 1/tau^2 -> infinity); a mere coordinate (caustic / Killing-horizon) '
+   'degeneracy would have p = (1,0,0)-type exponents with K bounded.')
 md()
 
 
-def run_collision(A, sgn, N, zmax, tmax):
+def run_collision(A, sgn, N, zmax, tmax, tol=None, nray=24):
     wv = waves[A]
     wl = [(wv, 1, 6.0, 1.0), (wv, -1, 6.0, sgn)]
-    lat = Lattice(N, zmax, wl)
+    mfn = None
+    if tol is not None:
+        wt = np.sqrt(np.log(A/tol))*W
+
+        def mfn(t, z, wt=wt):
+            return ((t + z - 6.0) < -wt) | ((t - z - 6.0) < -wt)
+    lat = Lattice(N, zmax, wl, mask_fn=mfn)
     U = lat.initial()
     d0 = lat.diagnostics(U, 0.0)
-    rec = dict(t=[], K2max_int=[], zK2=[], K2max_all=[], XYLmin_int=[], XYL0=[], Ldev=[], L0=[], CHmax=[], CMmax=[],
-               CHrms_int=[], XY0=[], K2_0=[], Kx0=[], Ky0=[], Kz0=[])
-    snaps = []
     i0 = int(np.argmin(np.abs(lat.z)))
+    assert abs(lat.z[i0]) < 1e-9
+    # null rays for the area law
+    Fs = lambda s: wv.FF(np.atleast_1d(np.asarray(s, float)))[0]
+    # s* with F(s*) = 1/sqrt(2)  (bisection on the precomputed F)
+    lo, hi = 0.0, wv.uc
+    for _ in range(80):
+        mid = 0.5*(lo + hi)
+        lo, hi = (mid, hi) if Fs(mid)[0] > 2**-0.5 else (lo, mid)
+    s_star = 0.5*(lo + hi)
+    s_list = np.concatenate([np.linspace(-2.0, s_star, nray), [s_star]])
+    zr = -6.0 - s_list
+    ray = dict(z=zr.copy(), done=np.zeros(len(s_list), bool), t=np.full(len(s_list), np.nan),
+               XYnum=np.full(len(s_list), np.nan))
+    rec = {k: [] for k in ['t', 'K2max_int', 'zK2', 'K2max_all', 'XYLmin', 'X0', 'Y0', 'L0', 'Xt0', 'Yt0', 'Lt0',
+                           'Kx0', 'Ky0', 'Kz0', 'Ldev', 'Lmax', 'CHmax', 'CMmax', 'CHrms_int', 'Xmin', 'zXmin',
+                           'KRE0', 'KREmax']}
+    snaps = []
+    prev = {'t': 0.0, 'L': U[2].copy(), 'XY0': 1.0}
+    events = {}
 
     def cb(t, U, step):
         dg = lat.diagnostics(U, t)
         K2 = dg['Kx']**2 + dg['Ky']**2 + dg['Kz']**2
-        inter = np.abs(lat.z) <= max(t - 6.0, 0.0) + 1.5  # interaction region + pulse width
-        XYL = U[0]*U[1]*U[2]
+        mk = lat.masked(t)
+        free = np.ones(N, bool) if (mk is None or mk.all()) else ~mk
+        inter = (np.abs(lat.z) <= max(t - 6.0, 0.0) + 2.0) & free
         rec['t'].append(t)
-        j = np.argmax(np.where(inter, K2, -1))
-        rec['K2max_int'].append(K2[j]); rec['zK2'].append(lat.z[j])
-        rec['K2max_all'].append(np.max(K2))
-        rec['XYLmin_int'].append(np.min(np.where(inter, XYL, np.inf)))
-        rec['XYL0'].append(XYL[i0]); rec['XY0'].append(U[0, i0]*U[1, i0]); rec['L0'].append(U[2, i0])
-        rec['Ldev'].append(np.max(np.abs(U[2] - 1)))
-        rec['CHmax'].append(np.max(np.abs(dg['CH']))); rec['CMmax'].append(np.max(np.abs(dg['CM'])))
+        K2i = np.where(inter, K2, -1.0)
+        j = int(np.argmax(K2i))
+        rec['K2max_int'].append(K2i[j] if inter.any() else 0.0); rec['zK2'].append(lat.z[j])
+        rec['K2max_all'].append(np.max(K2[free]))
+        rec['XYLmin'].append(np.min((U[0]*U[1]*U[2])[free]))
+        for nm, k in [('X0', 0), ('Y0', 1), ('L0', 2), ('Xt0', 3), ('Yt0', 4), ('Lt0', 5)]:
+            rec[nm].append(U[k, i0])
+        rec['Kx0'].append(dg['Kx'][i0]); rec['Ky0'].append(dg['Ky'][i0]); rec['Kz0'].append(dg['Kz'][i0])
+        rec['KRE0'].append(dg['KRE'][i0]); rec['KREmax'].append(np.max(np.abs(dg['KRE'][free])))
+        rec['Ldev'].append(np.max(np.abs(U[2] - 1))); rec['Lmax'].append(np.max(U[2]))
+        rec['CHmax'].append(np.max(np.abs(dg['CH'][free]))); rec['CMmax'].append(np.max(np.abs(dg['CM'][free])))
         rec['CHrms_int'].append(np.sqrt(np.mean(dg['CH'][inter]**2)) if inter.any() else 0.0)
-        rec['K2_0'].append(K2[i0]); rec['Kx0'].append(dg['Kx'][i0]); rec['Ky0'].append(dg['Ky'][i0])
-        rec['Kz0'].append(dg['Kz'][i0])
-        if step % max(1, (N - 1)//100) == 0:
-            snaps.append((t, U[2].copy(), K2.copy(), U.copy()))
-
-    events = {}
+        jx = int(np.argmin(np.where(free, U[0], np.inf)))
+        rec['Xmin'].append(U[0, jx]); rec['zXmin'].append(lat.z[jx])
+        # advance rays (Heun with L at old/new time)
+        dtt = t - prev['t']
+        act = ~ray['done']
+        if act.any():
+            z0 = ray['z'][act]
+            L1 = np.interp(z0, lat.z, prev['L'])
+            zp = z0 + dtt/L1
+            L2 = np.interp(zp, lat.z, U[2])
+            zn = z0 + 0.5*dtt*(1/L1 + 1/L2)
+            XY0 = U[0, i0]*U[1, i0]
+            idx = np.where(act)[0]
+            for q, (za, zb) in zip(idx, zip(z0, zn)):
+                if za < 0 <= zb:
+                    f = -za/(zb - za)
+                    ray['t'][q] = prev['t'] + f*dtt
+                    ray['XYnum'][q] = prev['XY0'] + f*(XY0 - prev['XY0'])
+                    ray['done'][q] = True
+            ray['z'][act] = zn
+        prev['t'], prev['L'], prev['XY0'] = t, U[2].copy(), U[0, i0]*U[1, i0]
+        if step % max(1, (N - 1)//200) == 0:
+            snaps.append((t, U[2].copy(), K2.copy()))
 
     def stop(t, U):
-        inter = np.abs(lat.z) <= max(t - 6.0, 0.0) + 1.5
+        mk = lat.masked(t)
+        free = np.ones(N, bool) if (mk is None or mk.all()) else ~mk
         for k, nm in enumerate('XYL'):
-            if np.min(U[k]) <= 0 and nm not in events:
-                i = int(np.argmin(U[k]))
-                events[nm] = dict(t=float(t), z=float(lat.z[i]), in_interaction_region=bool(inter[i]))
-        if np.min(U[2]) <= 0:
-            return 'L <= 0 at t=%.5f' % t
-        if np.max(np.abs(U)) > 1e6:
+            if np.min(U[k][free]) <= 0 and nm not in events:
+                i = int(np.argmin(np.where(free, U[k], np.inf)))
+                events[nm] = dict(t=float(t), z=float(lat.z[i]))
+        if np.min(U[2][free]) < 1e-3:
+            return 'L < 1e-3 at z=%.3f, t=%.6f' % (lat.z[np.argmin(np.where(free, U[2], np.inf))], t)
+        if np.max(np.abs(U[:, free])) > 1e6:
             return 'max|U| > 1e6 at t=%.5f' % t
         return None
     cb(0.0, U, 0)
-    every = max(1, (N - 1)//400)
     U, t, status = evolve(lat, U, 0.0, tmax, every=1, callback=cb, stop=stop)
     rec = {k: np.array(v) for k, v in rec.items()}
-    return dict(lat=lat, rec=rec, snaps=snaps, status=status, t_end=t, events=events,
+    return dict(lat=lat, rec=rec, snaps=snaps, status=status, t_end=t, events=events, s_star=s_star,
+                ray=dict(s=s_list, t=ray['t'], XYnum=ray['XYnum'], XYpred=2*Fs(s_list)**2 - 1),
                 CH0=float(np.max(np.abs(d0['CH']))), CM0=float(np.max(np.abs(d0['CM']))))
 
 
-def area_law_prediction(run, wv):
-    """Trace right-moving null rays backwards from (t*,0) through the numerical L; return s(t*) and
-    predicted area 2F(s)^2-1 for t* on the recorded times (using stored snapshots of L)."""
-    lat = run['lat']
-    snaps = run['snaps']
-    tsn = np.array([s[0] for s in snaps])
-    Ls = np.array([s[1] for s in snaps])
-    out_t, out_A = [], []
-    for k in range(len(tsn)):
-        tst = tsn[k]
-        if tst < 6.0:
-            continue
-        # backward integration with step = snapshot spacing (linear interp in z, nearest in t)
-        z, tc = 0.0, tst
-        kk = k
-        while kk > 0 and z > -(tc - 6.0) - 1e-9:
-            dtt = tsn[kk] - tsn[kk - 1]
-            Lh = 0.5*(np.interp(z, lat.z, Ls[kk]) + np.interp(z, lat.z, Ls[kk - 1]))
-            z -= dtt/Lh
-            tc = tsn[kk - 1]
-            kk -= 1
-        s = tc - z - 6.0
-        F, _ = wv.FF(np.array([s]))
-        out_t.append(tst); out_A.append(2*F[0]**2 - 1)
-    return np.array(out_t), np.array(out_A)
+def kasner_analysis(rec):
+    th = np.stack([rec['Xt0']/rec['X0'], rec['Yt0']/rec['Y0'], rec['Lt0']/rec['L0']], 1)
+    tht = th.sum(1)
+    p = th/tht[:, None]
+    K = np.stack([rec['Kx0'], rec['Ky0'], rec['Kz0']], 1)
+    return p, (p**2).sum(1), K/tht[:, None]**2, tht
 
 
 step5 = {}
 coll_plot = {}
-for A in [0.1, 0.3]:
+configs = [  # (A, sign, zmax, tol, list of h)
+    (0.1, 1.0, 40.0, None, [0.2, 0.1, 0.05, 0.025]),
+    (0.1, -1.0, 40.0, None, [0.2, 0.1, 0.05, 0.025]),
+    (0.3, 1.0, 7.5, None, [0.05, 0.025, 0.0125]),
+    (0.3, 1.0, 7.5, 1e-4, [0.05, 0.025, 0.0125, 0.00625]),
+    (0.3, 1.0, 7.5, 1e-6, [0.025, 0.0125]),
+    (0.3, 1.0, 7.5, 1e-9, [0.0125]),
+    (0.3, -1.0, 7.5, 1e-4, [0.05, 0.025, 0.0125, 0.00625]),
+]
+for A, sgn, zmax, tol, hs in configs:
     wv = waves[A]
-    # A=0.1: u_c=80, boundary far from any caustic until t ~ 46; A=0.3: u_c=9.3, the single-wave
-    # caustic behind each pulse reaches the boundary at t = 6+u_c-zmax = 7.8 (unavoidable with pulses at +-6)
-    zmax = 40.0 if A < 0.2 else 7.5
-    tmax = 6.0 + zmax  # interaction cone reaches the boundary
-    for sgn in [1.0, -1.0]:
-        key = 'A=%.1f,%s' % (A, 'aligned' if sgn > 0 else 'opposite')
-        step5[key] = {}
-        hs = [0.1, 0.05, 0.025, 0.0125] if A > 0.2 else [0.2, 0.1, 0.05, 0.025]
-        runs = {}
-        for h in hs:
-            N = int(round(2*zmax/h)) + 1
-            tt0 = time.time()
-            r = run_collision(A, sgn, N, zmax, tmax)
-            runs[N] = r
-            rec = r['rec']
-            jmax = int(np.argmax(rec['K2max_int']))
-            res = dict(h=r['lat'].h, N=N, zmax=zmax, status=r['status'], t_end=float(r['t_end']), events=r['events'],
-                       CH0=r['CH0'], CM0=r['CM0'], runtime_s=time.time() - tt0)
-            for tq in [6.0, 8.0, 10.0, 12.0, 15.0, 20.0, 30.0, 40.0, 50.0]:
-                j = np.searchsorted(rec['t'], tq)
-                if j < len(rec['t']) and rec['t'][j] - tq < 0.1:
-                    res['t=%g' % tq] = dict(K2max_int=float(rec['K2max_int'][j]), XYLmin_int=float(rec['XYLmin_int'][j]),
-                                            XYL0=float(rec['XYL0'][j]), L0=float(rec['L0'][j]),
-                                            Ldev=float(rec['Ldev'][j]), CHmax=float(rec['CHmax'][j]),
-                                            CHrms_int=float(rec['CHrms_int'][j]))
-            res['last'] = dict(t=float(rec['t'][-1]), K2max_int=float(rec['K2max_int'][-1]),
-                               zK2=float(rec['zK2'][-1]), K2max_all=float(rec['K2max_all'][-1]),
-                               XYLmin_int=float(rec['XYLmin_int'][-1]), XYL0=float(rec['XYL0'][-1]),
-                               XY0=float(rec['XY0'][-1]), L0=float(rec['L0'][-1]), Ldev=float(rec['Ldev'][-1]),
-                               CHmax=float(rec['CHmax'][-1]), CHrms_int=float(rec['CHrms_int'][-1]),
-                               K_at_0=[float(rec['Kx0'][-1]), float(rec['Ky0'][-1]), float(rec['Kz0'][-1])])
-            res['peak_K2_int'] = dict(t=float(rec['t'][jmax]), val=float(rec['K2max_int'][jmax]))
-            # area law at z=0
-            ta, Ap = area_law_prediction(r, wv)
-            if len(ta):
-                XYn = np.interp(ta, rec['t'], rec['XY0'])
-                res['area_law_max_abs_diff'] = float(np.max(np.abs(XYn - Ap)))
-                # predicted zero of area at z=0 (using numerical L for ray tracing)
-                zc = np.where(Ap <= 0)[0]
-                res['area_law_pred_zero_t'] = float(ta[zc[0]]) if len(zc) else None
-                res['area_law_min_pred'] = float(Ap.min())
-                res['area_law_XY0_last'] = float(XYn[-1])
-            step5[key][N] = res
-            print(key, N, res['status'], res['last'], flush=True)
-        coll_plot[key] = runs
+    key = 'A=%.1f,%s,%s' % (A, 'aligned' if sgn > 0 else 'opposite',
+                            'fixed-domain' if tol is None else 'exact-layer tol=%g' % tol)
+    step5[key] = {}
+    runs = {}
+    tmax = 6.0 + zmax
+    for h in hs:
+        N = int(round(2*zmax/h)) + 1
+        tt0 = time.time()
+        r = run_collision(A, sgn, N, zmax, tmax, tol=tol)
+        runs[N] = r
+        rec = r['rec']
+        p, sp2, Kn, tht = kasner_analysis(rec)
+        res = dict(h=r['lat'].h, N=N, zmax=zmax, tol=tol, status=r['status'], t_end=float(r['t_end']),
+                   events=r['events'], CH0=r['CH0'], CM0=r['CM0'], s_star=r['s_star'],
+                   max_abs_L0_minus_XY0=float(np.max(np.abs(rec['L0'] - rec['X0']*rec['Y0']))),
+                   runtime_s=time.time() - tt0)
+        for tq in [6.0, 8.0, 10.0, 15.0, 20.0, 25.0, 30.0, 32.0]:
+            j = np.searchsorted(rec['t'], tq)
+            if j < len(rec['t']) and rec['t'][j] - tq < 0.05:
+                res['t=%g' % tq] = dict(K2max_int=float(rec['K2max_int'][j]), XY0=float(rec['X0'][j]*rec['Y0'][j]),
+                                        L0=float(rec['L0'][j]), Ldev=float(rec['Ldev'][j]), Lmax=float(rec['Lmax'][j]),
+                                        CHmax=float(rec['CHmax'][j]), CHrms_int=float(rec['CHrms_int'][j]),
+                                        K2_0=float(rec['Kx0'][j]**2 + rec['Ky0'][j]**2 + rec['Kz0'][j]**2))
+        # samples by the value of L(z=0) on the way to the singularity
+        bylevel = {}
+        for lev in [0.5, 0.2, 0.1, 0.05, 0.02, 0.01, 0.005, 0.002]:
+            j = np.where(rec['L0'] <= lev)[0]
+            if len(j):
+                j = j[0]
+                bylevel['L0=%g' % lev] = dict(t=float(rec['t'][j]), K2_0=float(rec['Kx0'][j]**2 + rec['Ky0'][j]**2 + rec['Kz0'][j]**2),
+                                              KRE0=float(rec['KRE0'][j]), KREmax=float(rec['KREmax'][j]),
+                                              K2max_int=float(rec['K2max_int'][j]), XY0=float(rec['X0'][j]*rec['Y0'][j]),
+                                              p=p[j].tolist(), sum_p2=float(sp2[j]), K_over_theta2=Kn[j].tolist(),
+                                              p1mp=(p[j]*(1 - p[j])).tolist(), CHmax=float(rec['CHmax'][j]),
+                                              CHrms_int=float(rec['CHrms_int'][j]))
+        res['by_L0'] = bylevel
+        l_ = len(rec['t']) - 1
+        res['last'] = dict(t=float(rec['t'][l_]), K2max_int=float(rec['K2max_int'][l_]), zK2=float(rec['zK2'][l_]),
+                           K2max_all=float(rec['K2max_all'][l_]), XYLmin=float(rec['XYLmin'][l_]),
+                           XY0=float(rec['X0'][l_]*rec['Y0'][l_]), L0=float(rec['L0'][l_]), Ldev=float(rec['Ldev'][l_]),
+                           Lmax=float(rec['Lmax'][l_]), CHmax=float(rec['CHmax'][l_]), CHrms_int=float(rec['CHrms_int'][l_]),
+                           Xmin=float(rec['Xmin'][l_]), zXmin=float(rec['zXmin'][l_]),
+                           K_at_0=[float(rec['Kx0'][l_]), float(rec['Ky0'][l_]), float(rec['Kz0'][l_])],
+                           p=p[l_].tolist(), sum_p2=float(sp2[l_]))
+        ry = r['ray']
+        ok = np.isfinite(ry['t'])
+        res['area_law'] = dict(n_rays_arrived=int(ok.sum()), n_rays=int(len(ok)),
+                               max_abs_diff=float(np.max(np.abs(ry['XYnum'][ok] - ry['XYpred'][ok]))) if ok.any() else None,
+                               t_pred_XY0_zero=float(ry['t'][-1]) if ok[-1] else None)
+        step5[key][N] = res
+        print(key, N, res['status'], 'L0-XY0', res['max_abs_L0_minus_XY0'], res['area_law'], res['runtime_s'], flush=True)
+    coll_plot[key] = runs
 OUT['step5'] = {k: {str(N): v for N, v in d.items()} for k, d in step5.items()}
-
-
-
 
 for key, d in step5.items():
     md('### %s' % key)
     md()
-    md('| N | h | Zmax | initial max|C_H|, max|C_M| | stop | t_end | at t_end: max K^2 (interaction), z | XYL min (int.) | XY(z=0) | L(z=0) | max|L-1| | max|C_H| | rms C_H (int.) |')
-    md('|---|---|---|---|---|---|---|---|---|---|---|---|---|')
+    md('| N | h | initial max|C_H|, max|C_M| | stop reason | t_end | max|L(0)-XY(0)| | area law: rays arrived, max|XY_num - XY_pred| | predicted t(XY(0)=0) from ray s* | last: L(0) | XY(0) | K^2 at z=0 | max K^2 (int. region) at z | max|C_H| | rms C_H (int.) | max L |')
+    md('|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|')
     for N, r in d.items():
-        l = r['last']
-        md('| %d | %.4g | %.3g | %.1e, %.1e | %s | %.4f | %.3e, %.2f | %.3e | %.3e | %.4f | %.3e | %.2e | %.2e |' % (
-            N, r['h'], r['zmax'], r['CH0'], r['CM0'], r['status'], r['t_end'], l['K2max_int'], l['zK2'],
-            l['XYLmin_int'], l['XY0'], l['L0'], l['Ldev'], l['CHmax'], l['CHrms_int']))
+        l_ = r['last']; al = r['area_law']
+        md('| %d | %.4g | %.1e, %.1e | %s | %.5f | %.1e | %d/%d, %s | %s | %.3e | %.3e | %.3e | %.3e at %.2f | %.2e | %.2e | %.3f |' % (
+            N, r['h'], r['CH0'], r['CM0'], r['status'], r['t_end'], r['max_abs_L0_minus_XY0'], al['n_rays_arrived'],
+            al['n_rays'], fmt(al['max_abs_diff']), fmt(al['t_pred_XY0_zero']), l_['L0'], l_['XY0'],
+            sum(k*k for k in l_['K_at_0']), l_['K2max_int'], l_['zK2'], l_['CHmax'], l_['CHrms_int'], l_['Lmax']))
     md()
-    md('First X<=0 / Y<=0 / L<=0 events: ' + '; '.join('N=%d: %s' % (N, r['events']) for N, r in d.items()))
+    md('First non-positive X / Y / L among evolved points: ' + '; '.join('N=%d: %s' % (N, r['events'] or 'none') for N, r in d.items()))
     md()
-    md('Time samples (finest run that reached them): t: max K^2 in interaction region / XYL at z=0 / L(z=0) / max|L-1| / rms C_H (int.)')
+    md('Approach to the centre singularity, sampled when L(z=0) first drops below a level (K^2 = K_x^2+K_y^2+K_z^2 at z=0; '
+       'p = Theta/theta; Kasner prediction K_i/theta^2 = p_i(1-p_i)):')
     md()
-    Nf = max(d)
-    for tq in [6.0, 8.0, 10.0, 12.0, 15.0, 20.0, 30.0, 40.0, 50.0]:
-        k = 't=%g' % tq
-        cands = [N for N in sorted(d) if k in d[N]]
-        if cands:
-            parts = []
-            for N in cands:
-                v = d[N][k]
-                parts.append('N=%d: %.3e / %.4f / %.5f / %.3e / %.1e' % (N, v['K2max_int'], v['XYL0'], v['L0'], v['Ldev'],
-                                                                      v['CHrms_int']))
-            md('- t=%g: ' % tq + '; '.join(parts))
-    md()
+    md('| N | L(0) level | t | K^2(z=0) | Kretschmann/8 at z=0 | max|Kretschmann| (evolved) | XY(0) | p = (p_x,p_y,p_z) | sum p^2 | K/theta^2 | p(1-p) | rms C_H (int.) |')
+    md('|---|---|---|---|---|---|---|---|---|---|---|---|')
     for N, r in d.items():
-        if 'area_law_max_abs_diff' in r:
-            md('- N=%d: area law at z=0: max|XY_num - (2F(s)^2-1)| = %.2e, predicted zero of XY at z=0: t = %s, '
-               'XY(z=0) at last sample %.3e' % (N, r['area_law_max_abs_diff'], r['area_law_pred_zero_t'],
-                                                 r['area_law_XY0_last']))
+        for lev, v in r['by_L0'].items():
+            md('| %d | %s | %.5f | %.4e | %.4e | %.3e | %.3e | (%.3f, %.3f, %.3f) | %.4f | (%.3f, %.3f, %.3f) | (%.3f, %.3f, %.3f) | %.1e |' % (
+                N, lev.split('=')[1], v['t'], v['K2_0'], v['KRE0']/8, v['KREmax'], v['XY0'], *v['p'], v['sum_p2'],
+                *v['K_over_theta2'], *v['p1mp'], v['CHrms_int']))
     md()
 
 # ----------------------------------------------------------------------------------------
@@ -1051,23 +1171,40 @@ ax[1].set_xlim(Z0 - 3, 8); ax[1].set_xlabel('t'); ax[1].set_title('shear'); ax[1
 plt.tight_layout(); plt.savefig(os.path.join(RES, 'exp4_silent_vs_true.png'), dpi=120); plt.close()
 
 # (4) collision
-fig, ax = plt.subplots(2, 2, figsize=(13, 9))
-for col, key in enumerate(['A=0.3,aligned', 'A=0.1,aligned']):
+fig, ax = plt.subplots(2, 3, figsize=(18, 10))
+for col, key in enumerate(['A=0.1,aligned,fixed-domain', 'A=0.3,aligned,exact-layer tol=0.0001']):
     runs = coll_plot[key]
     Nf = sorted(runs)[-2] if len(runs) > 2 else max(runs)
     r = runs[Nf]
     tsn = np.array([s[0] for s in r['snaps']]); Ls = np.array([s[1] for s in r['snaps']])
-    im = ax[0, col].pcolormesh(r['lat'].z, tsn, Ls, cmap='magma', shading='auto')
-    plt.colorbar(im, ax=ax[0, col]); ax[0, col].set_title('L(t,z), %s, N=%d' % (key, Nf))
+    zz_ = r['lat'].z
+    sel = np.abs(zz_) <= (12 if col == 0 else 7.5)
+    im = ax[0, col].pcolormesh(zz_[sel], tsn, np.clip(Ls[:, sel], 0, 3), cmap='magma', shading='auto')
+    plt.colorbar(im, ax=ax[0, col]); ax[0, col].set_title('L(t,z), %s, N=%d' % (key, Nf), fontsize=9)
     ax[0, col].set_xlabel('z'); ax[0, col].set_ylabel('t')
     for N, rr in sorted(runs.items()):
-        ax[1, col].semilogy(rr['rec']['t'], rr['rec']['K2max_int'], label='max K^2 (int.), N=%d' % N)
-    rr = runs[max(runs)]
-    ax[1, col].semilogy(rr['rec']['t'], rr['rec']['XYL0'], 'k--', label='XYL at z=0 (finest)')
-    ax[1, col].semilogy(rr['rec']['t'], np.abs(rr['rec']['CHmax']) + 1e-16, 'g:', label='max|C_H| (finest)')
-    ax[1, col].set_xlabel('t'); ax[1, col].set_title('%s: curvature, volume, constraint' % key)
-    ax[1, col].legend(fontsize=7); ax[1, col].set_ylim(1e-12, None)
-plt.tight_layout(); plt.savefig(os.path.join(RES, 'exp4_collision.png'), dpi=120); plt.close()
+        q = rr['rec']
+        l, = ax[1, col].semilogy(q['t'], q['Kx0']**2 + q['Ky0']**2 + q['Kz0']**2, label='K^2 at z=0, N=%d' % N)
+        ax[1, col].semilogy(q['t'], q['K2max_all'], ':', color=l.get_color(), lw=0.8)
+    q = runs[max(runs)]['rec']
+    ax[1, col].semilogy(q['t'], q['X0']*q['Y0']*q['L0'], 'k--', label='XYL at z=0 (finest)')
+    ax[1, col].semilogy(q['t'], q['CHmax'] + 1e-16, 'g-.', label='max|C_H| (finest)')
+    ax[1, col].set_xlabel('t'); ax[1, col].set_title('%s: K^2 (solid z=0, dotted max over grid)' % key, fontsize=9)
+    ax[1, col].legend(fontsize=7); ax[1, col].set_ylim(1e-12, 1e12)
+    ax[1, col].set_xlim(4 if col == 0 else 4, q['t'][-1] + 0.2)
+for key, mk_ in [('A=0.1,aligned,fixed-domain', 'o'), ('A=0.3,aligned,exact-layer tol=0.0001', 's')]:
+    r = coll_plot[key][max(coll_plot[key])]
+    ry = r['ray']
+    ax[0, 2].plot(ry['t'], ry['XYpred'], mk_, mfc='none', label='%s: 2F(s)^2-1 (ray arrival)' % key)
+    ax[0, 2].plot(r['rec']['t'], r['rec']['X0']*r['rec']['Y0'], '-', lw=1, label='%s: XY(t,0) numerical' % key)
+    for N, rr in sorted(coll_plot[key].items()):
+        q = rr['rec']
+        ax[1, 2].loglog(q['L0'], q['Kx0']**2 + q['Ky0']**2 + q['Kz0']**2, label='%s N=%d' % (key.split(',')[0], N))
+ax[0, 2].set_xlabel('t'); ax[0, 2].set_ylabel('XY at z=0'); ax[0, 2].set_title('area law check at z=0', fontsize=9)
+ax[0, 2].legend(fontsize=6)
+ax[1, 2].invert_xaxis(); ax[1, 2].set_xlabel('L(t, z=0) (= XY there)'); ax[1, 2].set_ylabel('K^2 at z=0')
+ax[1, 2].set_title('curvature vs collapse at the centre', fontsize=9); ax[1, 2].legend(fontsize=6)
+plt.tight_layout(); plt.savefig(os.path.join(RES, 'exp4_collision.png'), dpi=110); plt.close()
 
 OUT['runtime_s'] = time.time() - T0
 md('Runtime: %.1f s.' % OUT['runtime_s'])
